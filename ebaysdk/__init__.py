@@ -9,7 +9,7 @@ Licensed under CDDL 1.0
 import platform
 import logging
 
-__version__ = '2.2.0'
+__version__ = '2.2.1dev'
 Version = __version__  # for backward compatibility
 
 try:

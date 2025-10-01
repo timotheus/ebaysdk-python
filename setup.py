@@ -14,13 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from setuptools import setup, find_packages
-import re
-import os
-
-PKG = 'ebaysdk'
-
-version = __import__(PKG).get_version()
+from setuptools import setup
 
 long_desc = """This SDK is a programatic inteface into the eBay
 APIs. It simplifies development and cuts development time by standerizing
@@ -35,15 +29,14 @@ def requirements_file_to_list(fn="requirements.txt"):
         return [x.rstrip() for x in list(f) if x and not x.startswith('#')]
 
 setup(
-    name=PKG,
-    version=version,
+    name="ebaysdk",
+    version="2.2.1dev",
     description="eBay SDK for Python",
     author="Tim Keefer",
     author_email="tkeefer@gmail.com",
     url="https://github.com/timotheus/ebaysdk-python",
     license="COMMON DEVELOPMENT AND DISTRIBUTION LICENSE (CDDL) Version 1.0",
-    packages=find_packages(),
-    provides=[PKG],
+    packages=["ebaysdk"],
     install_requires=['lxml', 'requests'], #requirements_file_to_list(),
     test_suite='tests',
     long_description=long_desc,
