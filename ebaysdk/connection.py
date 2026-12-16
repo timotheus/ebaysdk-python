@@ -6,29 +6,33 @@ Authored by: Tim Keefer
 Licensed under CDDL 1.0
 '''
 
-from ebaysdk import log
-
+import hashlib
+import json
 import re
+import os
+import tempfile
 import time
 import uuid
 import webbrowser
+from pathlib import Path
 
+from authlib.integrations.base_client.errors import OAuthError
+from authlib.integrations.requests_client import OAuth2Session
 from requests import Request, Session
 from requests.adapters import HTTPAdapter
+from requests.exceptions import RequestException
+from urllib3.util.retry import Retry
 
 from xml.dom.minidom import parseString
 from xml.parsers.expat import ExpatError
 
-from ebaysdk import set_stream_logger, UserAgent
+from ebaysdk import log, set_stream_logger, UserAgent
 from ebaysdk.utils import getNodeText as getNodeTextUtils, smart_encode, smart_decode
 from ebaysdk.utils import getValue, smart_encode_request_data
 from ebaysdk.response import Response
-from ebaysdk.exception import ConnectionError, ConnectionResponseError
+from ebaysdk.exception import ConnectionConfigError, ConnectionError, ConnectionResponseError
 
-HTTP_SSL = {
-    False: 'http',
-    True: 'https',
-}
+_DEFAULT_TOKEN_CACHE_DIR = Path(tempfile.gettempdir()) / "ebaysdk_token_cache"
 
 
 class BaseConnection(object):
@@ -62,9 +66,19 @@ class BaseConnection(object):
                 'https': proxy
             }
 
+        self.adapter = HTTPAdapter(
+            max_retries=Retry(
+                total=3,
+                backoff_factor=1.0,
+                status_forcelist=(429, 500, 502, 503, 504),
+                allowed_methods=('GET', 'POST', 'PUT', 'DELETE'),
+                raise_on_status=False,
+            )
+        )
+
         self.session = Session()
-        self.session.mount('http://', HTTPAdapter(max_retries=3))
-        self.session.mount('https://', HTTPAdapter(max_retries=3))
+        self.session.mount('http://', self.adapter)
+        self.session.mount('https://', self.adapter)
 
         self.parallel = parallel
 
@@ -136,28 +150,36 @@ class BaseConnection(object):
         self._request_dict = data
         self._request_id = uuid.uuid4()
 
+        method = self.build_request_method(verb)
         url = self.build_request_url(verb)
 
         headers = self.build_request_headers(verb)
-        headers.update({'User-Agent': UserAgent,
-                        'X-EBAY-SDK-REQUEST-ID': str(self._request_id)})
+        headers.update({
+            'User-Agent': UserAgent,
+            'X-EBAY-SDK-REQUEST-ID': str(self._request_id)},
+        )
 
         # if we are adding files, we ensure there is no Content-Type header already defined
         # otherwise Request will use the existing one which is likely not to be multipart/form-data
         # data must also be a dict so we make it so if needed
 
-        requestData = self.build_request_data(verb, data, verb_attrs)
+        request_data = self.build_request_data(verb, data, verb_attrs)
         if files:
-            del(headers['Content-Type'])
-            if isinstance(requestData, str):  # pylint: disable-msg=E0602
-                requestData = {'XMLPayload': requestData}
+            if 'Content-Type' in headers:
+                del(headers['Content-Type'])
+            if isinstance(request_data, str):  # pylint: disable-msg=E0602
+                request_data = {'XMLPayload': request_data}
 
-        request = Request(self.method,
-                          url,
-                          data=smart_encode_request_data(requestData),
-                          headers=headers,
-                          files=files,
-                          )
+        params = self.build_request_query(verb, data)
+
+        request = Request(
+            method,
+            url,
+            data=smart_encode_request_data(request_data),
+            params=params,
+            headers=headers,
+            files=files,
+        )
 
         self.request = request.prepare()
 
@@ -167,9 +189,15 @@ class BaseConnection(object):
     def build_request_data(self, verb, data, verb_attrs):
         return ""
 
+    def build_request_query(self, verb, data):
+        return None
+
+    def build_request_method(self, verb):
+        return self.method
+
     def build_request_url(self, verb):
         url = "%s://%s%s" % (
-            HTTP_SSL[self.config.get('https', True)],
+            'https' if self.config.get('https', True) else 'http',
             self.config.get('domain'),
             self.config.get('uri')
         )
@@ -186,12 +214,18 @@ class BaseConnection(object):
             self.parallel._add_request(self)
             return None
 
-        self.response = self.session.send(self.request,
-                                          verify=True,
-                                          proxies=self.proxies,
-                                          timeout=self.timeout,
-                                          allow_redirects=True
-                                          )
+        try:
+            self.response = self.session.send(
+                self.request,
+                verify=True,
+                proxies=self.proxies,
+                timeout=self.timeout,
+                allow_redirects=True
+            )
+        except RequestException as e:
+            raise ConnectionError(str(e)) from e
+        finally:
+            self.session.close()
 
         log.debug('RESPONSE (%s):' % self._request_id)
         log.debug('elapsed time=%s' % self.response.elapsed)
@@ -202,13 +236,14 @@ class BaseConnection(object):
     def process_response(self, parse_response=True):
         """Post processing of the response"""
 
-        self.response = Response(self.response,
-                                 verb=self.verb,
-                                 list_nodes=self._list_nodes,
-                                 datetime_nodes=self.datetime_nodes,
-                                 parse_response=parse_response)
+        self.response = Response(
+            self.response,
+            verb=self.verb,
+            list_nodes=self._list_nodes,
+            datetime_nodes=self.datetime_nodes,
+            parse_response=parse_response
+        )
 
-        self.session.close()
         # set for backward compatibility
         self._response_content = self.response.content
 
@@ -346,3 +381,152 @@ class BaseConnection(object):
 
     def opendoc(self):
         webbrowser.open(self.config.get('doc_url'))
+
+
+class OAuthConnection(BaseConnection):
+    """Base Connection Class for eBay OAuth 2.0 REST APIs."""
+
+    def __init__(self, **kwargs):
+        super(OAuthConnection, self).__init__(**kwargs)
+
+        # REST APIs use JSON rather than XML nodes
+        self.datetime_nodes = []
+        self.base_list_nodes = []
+
+    def build_request_headers(self, verb):
+        """Build standard request headers for eBay REST APIs."""
+        return {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Authorization": f"Bearer {self.access_token}",
+            "X-EBAY-C-MARKETPLACE-ID": self.config.get("siteid"),
+        }
+
+    def process_response(self, parse_response=True):
+        """Post processing for REST JSON responses (supports 2xx status codes)."""
+        self._response_content = self.response.content
+
+        if not (200 <= self.response.status_code < 300):
+            self._response_error = self.response.reason
+
+    def _get_resp_body_errors(self):
+        """Parses JSON response content for eBay REST API errors and warnings."""
+        if self._resp_body_errors and len(self._resp_body_errors) > 0:
+            return self._resp_body_errors
+
+        errors = []
+        warnings = []
+        resp_codes = []
+
+        if self.verb is None or not self.response.content:
+            return errors
+
+        try:
+            response_data = self.response.json()
+        except ValueError:
+            return errors
+
+        if not isinstance(response_data, dict):
+            return errors
+
+        for error in response_data.get("errors", []):
+            error_code = error.get("errorId")
+            error_category = error.get("category")
+            error_message = error.get("message")
+
+            if error_code not in resp_codes:
+                resp_codes.append(error_code)
+
+            errors.append(f"Category: {error_category}, Code: {error_code}, {error_message}")
+
+        for warning in response_data.get("warnings", []):
+            warning_code = warning.get("errorId")
+            warning_category = warning.get("category")
+            warning_message = warning.get("message")
+
+            if warning_code not in resp_codes:
+                resp_codes.append(warning_code)
+
+            warnings.append(f"Category: {warning_category}, Code: {warning_code}, {warning_message}")
+
+        self._resp_body_warnings = warnings
+        self._resp_body_errors = errors
+        self._resp_codes = resp_codes
+
+        if self.config.get("warnings") and warnings:
+            log.warning("%s: %s\n\n" % (self.verb, "\n".join(warnings)))
+
+        if self.config.get("errors") and errors:
+            log.error("%s: %s\n\n" % (self.verb, "\n".join(errors)))
+
+        return errors
+
+    def _token_cache_path(self, client_id):
+        """Get token cache path"""
+        cache_dir = Path(self.config.get("token_cache_dir", _DEFAULT_TOKEN_CACHE_DIR))
+        cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        key = hashlib.sha256(f"{self.config.get('domain')}:{client_id}".encode()).hexdigest()[:16]
+        return cache_dir / f"token_{key}.json"
+
+    def _load_cached_token(self, client_id):
+        """Loads cached token"""
+        path = self._token_cache_path(client_id)
+        try:
+            with open(path) as f:
+                return json.load(f)
+        except (FileNotFoundError, OSError, json.JSONDecodeError):
+            return None
+
+    def _store_cached_token(self, client_id, token):
+        """Stores cached token"""
+        path = self._token_cache_path(client_id)
+        fd, tmp_path = tempfile.mkstemp(dir=path.parent, prefix=".tmp_token_")
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(dict(token), f)
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, path)
+        except Exception:
+            os.unlink(tmp_path)
+            raise
+
+    @staticmethod
+    def _is_token_expired(token, leeway=60):
+        """Checks if token is missing or expired."""
+        return not isinstance(token, dict) or token.get("expires_at", 0) - leeway <= time.time()
+
+    @property
+    def access_token(self):
+        """Get OAuth access token using client credentials flow."""
+        client_id = self.config.get("appid")
+        client_secret = self.config.get("certid")
+        domain = self.config.get("domain")
+
+        if not client_id or not client_secret:
+            raise ConnectionConfigError("appid (client id) and certid (client secret) are required for OAuth")
+
+        if not hasattr(self, "_token"):
+            self._token = self._load_cached_token(client_id)
+
+        if self._is_token_expired(self._token):
+            try:
+                with OAuth2Session(
+                    client_id=client_id,
+                    client_secret=client_secret,
+                    scope=f"https://{domain}/oauth/api_scope",
+                    token_endpoint_auth_method="client_secret_basic",
+                ) as client:
+                    client.mount("https://", self.adapter)
+
+                    self._token = client.fetch_token(
+                        url=f"https://{domain}/identity/v1/oauth2/token",
+                        grant_type="client_credentials",
+                        proxies=self.proxies,
+                        timeout=self.timeout,
+                    )
+            except (OAuthError, RequestException) as e:
+                raise ConnectionError(f"Failed to get access token: {e}") from e
+
+            self._store_cached_token(client_id, self._token)
+
+        return self._token["access_token"]

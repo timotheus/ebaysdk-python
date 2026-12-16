@@ -30,6 +30,10 @@ class ConnectionResponseError(EbaySDKError):
     pass
 
 
+class InvalidRequestError(EbaySDKError):
+    pass
+
+
 class RequestPaginationError(EbaySDKError):
     pass
 
