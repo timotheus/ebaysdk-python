@@ -88,7 +88,7 @@ class Connection(BaseConnection):
         self.config.set('uri', '/ws/api.dll')
         self.config.set('warnings', True)
         self.config.set('errors', True)
-        self.config.set('https', True)
+        self.config.set('https', True, force=True)
         self.config.set('siteid', '0')
         self.config.set('response_encoding', 'XML')
         self.config.set('request_encoding', 'XML')
@@ -799,7 +799,7 @@ class Connection(BaseConnection):
         self._resp_codes = resp_codes
 
         if self.config.get('warnings') and len(warnings) > 0:
-            log.warn("{verb}: {message}\n\n".format(
+            log.warning("{verb}: {message}\n\n".format(
                 verb=self.verb, message="\n".join(warnings)))
 
         if self.response.reply.Ack == 'Failure':

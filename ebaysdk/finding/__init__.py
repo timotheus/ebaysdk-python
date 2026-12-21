@@ -74,7 +74,7 @@ class Connection(BaseConnection):
         # override yaml defaults with args sent to the constructor
         self.config.set('domain', kwargs.get('domain', 'svcs.ebay.com'))
         self.config.set('uri', '/services/search/FindingService/v1')
-        self.config.set('https', True)
+        self.config.set('https', True, force=True)
         self.config.set('warnings', True)
         self.config.set('errors', True)
         self.config.set('siteid', 'EBAY-US')
@@ -271,7 +271,7 @@ class Connection(BaseConnection):
         self._resp_codes = resp_codes
 
         if self.config.get('warnings') and len(warnings) > 0:
-            log.warn("%s: %s\n\n" % (self.verb, "\n".join(warnings)))
+            log.warning("%s: %s\n\n" % (self.verb, "\n".join(warnings)))
 
         try:
             if self.response.reply.ack == 'Success' and len(errors) > 0 and self.config.get('errors'):

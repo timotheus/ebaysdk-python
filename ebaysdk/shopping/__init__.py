@@ -72,21 +72,19 @@ class Connection(BaseConnection):
         self.config.set('uri', '/shopping')
         self.config.set('warnings', True)
         self.config.set('errors', True)
-        self.config.set('https', False)
+        self.config.set('https', True, force=True)
         self.config.set('siteid', '0')
         self.config.set('response_encoding', 'XML')
         self.config.set('request_encoding', 'XML')
         self.config.set('proxy_host', None)
         self.config.set('proxy_port', None)
         self.config.set('appid', None)
+        self.config.set('iaf_token', None)
         self.config.set('version', '799')
         self.config.set('trackingid', None)
         self.config.set('trackingpartnercode', None)
         self.config.set(
             'doc_url', 'http://developer.ebay.com/DevZone/Shopping/docs/CallRef/index.html')
-
-        if self.config.get('https') and self.debug:
-            print("HTTPS is not supported on the Shopping API.")
 
         self.datetime_nodes = ['timestamp', 'registrationdate', 'creationtime',
                                'commenttime', 'updatetime', 'estimateddeliverymintime',
@@ -94,6 +92,7 @@ class Connection(BaseConnection):
                                'estimateddeliverymaxtime', 'endtime', 'starttime']
 
         self.base_list_nodes = [
+            'getcategoryinforesponse.categoryarray.category',
             'findhalfproductsresponse.halfcatalogproduct.productid',
             'findhalfproductsresponse.halfproducts.product',
             'getshippingcostsresponse.internationalshippingserviceoption.shipsto',
@@ -147,6 +146,10 @@ class Connection(BaseConnection):
             headers.update({
                 "X-EBAY-API-TRACKING-PARTNER-CODE": self.config.get('trackingpartnercode')
             })
+
+        if self.config.get('iaf_token', None):
+            headers["X-EBAY-API-IAF-TOKEN"] = self.config.get('iaf_token')
+    
 
         return headers
 
@@ -246,7 +249,7 @@ class Connection(BaseConnection):
         self._resp_codes = resp_codes
 
         if self.config.get('warnings') and len(warnings) > 0:
-            log.warn("%s: %s\n\n" % (self.verb, "\n".join(warnings)))
+            log.warning("%s: %s\n\n" % (self.verb, "\n".join(warnings)))
 
         if self.response.reply.Ack == 'Failure':
             if self.config.get('errors'):
